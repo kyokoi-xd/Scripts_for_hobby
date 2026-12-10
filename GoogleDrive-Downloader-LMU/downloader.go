@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,11 +22,21 @@ import (
 
 // ---------- НАСТРОЙКИ ----------
 
+// Если true — для каждого базового имени файла скачивается только ПОСЛЕДНЯЯ версия.
+// Версия распознаётся как цифры через точку: "1.3.3", "2.0", "1.2.3.4".
+// Пример: "Hymo 1.3.3.sto" и "Hymo 1.2.3.sto" → скачается только 1.3.3.
+var keepOnlyLatestVersion = false
+
+// Регулярка: base + разделитель (пробел/подчёркивание/дефис) + версия + хвост.
+// "v" перед версией допускается: "Hymo v1.3.3".
+var versionInNameRe = regexp.MustCompile(`^(.+?)[\s_\-]+v?(\d+(?:\.\d+)+)(.*)$`)
+
 // Если карта непустая — скачиваются ТОЛЬКО файлы с этими расширениями.
 // Пустая карта = скачивать всё.
 var allowedExtensions = map[string]bool{
 	// ".sto": true,
 	// ".zip": true,   // раскомментируйте при необходимости
+	".svm": true,
 }
 
 // Папки с этими именами (точное совпадение) не обходятся и не скачиваются.
@@ -133,7 +145,16 @@ func collectFolder(ctx context.Context, srv *drive.Service, folderID, relPath st
 
 // downloadAll проходит по состоянию и качает то, что ещё не скачано.
 func downloadAll(ctx context.Context, srv *drive.Service, st *DownloadState) error {
-	total := len(st.Files)
+	files := st.Files
+
+	if keepOnlyLatestVersion {
+		before := len(files)
+		files = filterByLatestVersion(files)
+		log.Printf("🔽 Фильтр версий: %d → %d файлов (пропущено устаревших: %d)",
+			before, len(files), before-len(files))
+	}
+
+	total := len(files)
 	log.Printf("📋 В очереди файлов: %d", total)
 
 	for i, f := range st.Files {
@@ -274,6 +295,91 @@ func downloadFile(ctx context.Context, srv *drive.Service, fileID, filePath stri
 	return nil
 }
 
+// parseVersionedName разбирает имя файла на базовое имя, версию и расширение.
+// Если версии в имени нет — ok=false.
+func parseVersionedName(name string) (base, ver, ext string, ok bool) {
+	ext = strings.ToLower(filepath.Ext(name))
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	m := versionInNameRe.FindStringSubmatch(stem)
+	if m == nil {
+		return "", "", ext, false
+	}
+	base = strings.ToLower(strings.TrimSpace(m[1]))
+	ver = m[2]
+	return base, ver, ext, true
+}
+
+// parseVersion превращает "1.3.3" в []int{1,3,3}.
+func parseVersion(s string) []int {
+	parts := strings.Split(s, ".")
+	out := make([]int, len(parts))
+	for i, p := range parts {
+		n, _ := strconv.Atoi(p)
+		out[i] = n
+	}
+	return out
+}
+
+// compareVersions лексикографически сравнивает версии.
+func compareVersions(a, b []int) int {
+	n := len(a)
+	if len(b) > n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		av, bv := 0, 0
+		if i < len(a) {
+			av = a[i]
+		}
+		if i < len(b) {
+			bv = b[i]
+		}
+		if av < bv {
+			return -1
+		}
+		if av > bv {
+			return 1
+		}
+	}
+	return 0
+}
+
+// filterByLatestVersion оставляет только файлы с максимальной версией
+// в каждой группе (базовое имя + расширение). Файлы без версии сохраняются все.
+func filterByLatestVersion(files []FileState) []FileState {
+	type key struct{ base, ext string }
+	groups := make(map[key][]FileState)
+	var out []FileState
+
+	for _, f := range files {
+		base, _, ext, ok := parseVersionedName(f.Name)
+		if !ok {
+			out = append(out, f)
+			continue
+		}
+		k := key{base: base, ext: ext}
+		groups[k] = append(groups[k], f)
+	}
+
+	for _, group := range groups {
+		var maxVer []int
+		for _, f := range group {
+			_, ver, _, _ := parseVersionedName(f.Name)
+			v := parseVersion(ver)
+			if maxVer == nil || compareVersions(v, maxVer) > 0 {
+				maxVer = v
+			}
+		}
+		for _, f := range group {
+			_, ver, _, _ := parseVersionedName(f.Name)
+			if compareVersions(parseVersion(ver), maxVer) == 0 {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
 // ---------- MAIN ----------
 
 func main() {
@@ -292,7 +398,7 @@ func main() {
 		log.Fatalf("Drive service: %v", err)
 	}
 
-	folderID := "1rM0rFrinm_uQ6ZMDj3b-RfYrNTaPSmSV"
+	folderID := "1x-ullIBU8uAbpfJm7dEPkrrGtW4ff7Lr"
 	localBasePath := "./downloads"
 	statePath := ".download_state.json"
 

@@ -25,6 +25,7 @@ func main() {
 	root := flag.String("root", defaultRoot, "корневая папка (по умолчанию — путь к downloads)")
 	apply := flag.Bool("apply", false, "реально перемещать файлы (по умолчанию — dry-run)")
 	verbose := flag.Bool("v", false, "печатать каждую посещённую папку")
+	deleteDupes := flag.Bool("delete-dupes", false, "если в целевой папке уже есть файл с таким именем — удалить исходный")
 	flag.Parse()
 
 	fmt.Printf("Root: %s\n", *root)
@@ -52,7 +53,7 @@ func main() {
 		}
 	}
 
-	moved, skipped, dry, dirsSeen, filesSeen := 0, 0, 0, 0, 0
+	moved, skipped, dry, deleted, dirsSeen, filesSeen := 0, 0, 0, 0, 0, 0
 
 	err = filepath.WalkDir(*root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -91,6 +92,34 @@ func main() {
 		dstDir := filepath.Join(parentDir, abbr)
 		dst := filepath.Join(dstDir, name)
 
+		// Проверяем, есть ли уже файл в целевой папке — работает и в dry-run.
+		exists := false
+		if _, err := os.Stat(dst); err == nil {
+			exists = true
+		}
+
+		// === Дубликат ===
+		if exists {
+			if !*deleteDupes {
+				fmt.Printf("SKIP (exists): %s\n", dst)
+				skipped++
+				return nil
+			}
+			if !*apply {
+				fmt.Printf("[DRY] DELETE-DUPE: %s (уже есть в %s)\n", path, dstDir)
+				dry++
+				return nil
+			}
+			if err := os.Remove(path); err != nil {
+				log.Printf("delete dupe %s: %v", path, err)
+				return nil
+			}
+			fmt.Printf("DELETED-DUPE: %s (уже есть в %s)\n", path, dstDir)
+			deleted++
+			return nil
+		}
+
+		// === Новый файл — перемещение ===
 		if !*apply {
 			// fmt.Printf("[DRY] %s -> %s\n", path, dst)
 			dry++
@@ -98,10 +127,6 @@ func main() {
 		}
 		if err := os.MkdirAll(dstDir, 0o755); err != nil {
 			log.Printf("mkdir %s: %v", dstDir, err)
-			return nil
-		}
-		if _, err := os.Stat(dst); err == nil {
-			fmt.Printf("SKIP (exists): %s\n", dst)
 			return nil
 		}
 		if err := os.Rename(path, dst); err != nil {
@@ -116,8 +141,8 @@ func main() {
 		log.Fatalf("walk: %v", err)
 	}
 
-	fmt.Printf("\nГотово. dirs_seen=%d, files_seen=%d, moved=%d, skipped=%d, dry=%d\n",
-		dirsSeen, filesSeen, moved, skipped, dry)
+	fmt.Printf("\nГотово. dirs_seen=%d, files_seen=%d, moved=%d, deleted=%d, skipped=%d, dry=%d\n",
+		dirsSeen, filesSeen, moved, deleted, skipped, dry)
 }
 
 func matchAbbr(name string, patterns []abbrPattern) string {

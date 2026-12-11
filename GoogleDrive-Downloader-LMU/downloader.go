@@ -157,26 +157,94 @@ func downloadAll(ctx context.Context, srv *drive.Service, st *DownloadState) err
 	total := len(files)
 	log.Printf("📋 В очереди файлов: %d", total)
 
-	for i, f := range st.Files {
-		filePath := filepath.Join(st.LocalBase, f.RelPath)
+	// Один раз строим индекс локальных файлов для поиска перемещённых.
+	log.Printf("🔍 Строю индекс локальных файлов...")
+	localIdx, err := buildLocalIndex(st.LocalBase)
+	if err != nil {
+		log.Printf("⚠️  Не удалось построить индекс: %v (поиск перемещённых отключён)", err)
+		localIdx = make(map[string][]string)
+	}
+	log.Printf("📂 В локальной папке найдено файлов: %d", countIndex(localIdx))
 
-		// Ранний выход: если файл уже на диске и размер совпадает — пропускаем.
-		if info, err := os.Stat(filePath); err == nil && f.Size > 0 && info.Size() == f.Size {
+	var skippedExists, skippedReorg, downloaded int
+
+	for i, f := range files { // ✅ БЫЛО st.Files — исправлено
+		expectedPath := filepath.Join(st.LocalBase, f.RelPath)
+
+		// 1. Точное совпадение пути — файл на месте.
+		if info, err := os.Stat(expectedPath); err == nil && f.Size > 0 && info.Size() == f.Size {
+			skippedExists++
 			log.Printf("[%d/%d] ✅ Уже есть: %s", i+1, total, f.RelPath)
 			continue
 		}
 
-		// Гарантируем, что родительская директория существует.
-		if err := os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-			return fmt.Errorf("mkdir %s: %w", filepath.Dir(filePath), err)
+		// 2. Файл мог быть перемещён в подпапку внутри track-папки.
+		if f.Size > 0 {
+			if foundPath, ok := findReorganized(localIdx, expectedPath, f.Name, f.Size); ok {
+				skippedReorg++
+				log.Printf("[%d/%d] 📦 Найден перемещённый: %s → %s", i+1, total, f.RelPath, foundPath)
+				continue
+			}
+		}
+
+		// 3. Скачиваем.
+		if err := os.MkdirAll(filepath.Dir(expectedPath), os.ModePerm); err != nil {
+			return fmt.Errorf("mkdir %s: %w", filepath.Dir(expectedPath), err)
 		}
 
 		log.Printf("[%d/%d] ⬇️  %s", i+1, total, f.RelPath)
-		if err := downloadFileWithRetry(ctx, srv, f.ID, filePath, f.Size); err != nil {
+		if err := downloadFileWithRetry(ctx, srv, f.ID, expectedPath, f.Size); err != nil {
 			return err
 		}
+		downloaded++
 	}
+
+	log.Printf("📊 Итог: уже было — %d, найдено перемещённых — %d, скачано — %d",
+		skippedExists, skippedReorg, downloaded)
 	return nil
+}
+
+// buildLocalIndex обходит root и строит индекс "имя|размер" → список путей.
+func buildLocalIndex(root string) (map[string][]string, error) {
+	idx := make(map[string][]string)
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		key := fmt.Sprintf("%s|%d", info.Name(), info.Size())
+		idx[key] = append(idx[key], path)
+		return nil
+	})
+	return idx, err
+}
+
+// findReorganized ищет файл с тем же именем и размером внутри родительской папки
+// ожидаемого пути (то есть внутри track-папки, где вы наводили порядок).
+func findReorganized(idx map[string][]string, expectedPath, name string, size int64) (string, bool) {
+	trackDir := filepath.Dir(expectedPath)
+	key := fmt.Sprintf("%s|%d", name, size)
+
+	for _, cand := range idx[key] {
+		rel, err := filepath.Rel(trackDir, cand)
+		if err != nil {
+			continue
+		}
+		// Файл должен лежать ВНУТРИ trackDir (в подпапке или прямо там),
+		// но не сама trackDir и не снаружи неё.
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		return cand, true
+	}
+	return "", false
+}
+
+func countIndex(idx map[string][]string) int {
+	n := 0
+	for _, v := range idx {
+		n += len(v)
+	}
+	return n
 }
 
 // ---------- RETRY ----------
